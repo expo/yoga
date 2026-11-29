@@ -33,6 +33,8 @@ class StyleValuePool {
       handle.setType(StyleValueHandle::Type::Undefined);
     } else if (length.isAuto()) {
       handle.setType(StyleValueHandle::Type::Auto);
+    } else if (length.isCalc()) {
+      storeCalc(handle, length.calcPoints(), length.calcPercent());
     } else {
       auto type = length.isPoints() ? StyleValueHandle::Type::Point
                                     : StyleValueHandle::Type::Percent;
@@ -51,6 +53,8 @@ class StyleValuePool {
       storeKeyword(handle, StyleValueHandle::Keyword::Stretch);
     } else if (sizeValue.isFitContent()) {
       storeKeyword(handle, StyleValueHandle::Keyword::FitContent);
+    } else if (sizeValue.isCalc()) {
+      storeCalc(handle, sizeValue.calcPoints(), sizeValue.calcPercent());
     } else {
       auto type = sizeValue.isPoints() ? StyleValueHandle::Type::Point
                                        : StyleValueHandle::Type::Percent;
@@ -74,14 +78,16 @@ class StyleValuePool {
     } else {
       assert(
           handle.type() == StyleValueHandle::Type::Point ||
-          handle.type() == StyleValueHandle::Type::Percent);
+          handle.type() == StyleValueHandle::Type::Percent ||
+          handle.type() == StyleValueHandle::Type::Calc);
       float value = (handle.isValueIndexed())
           ? std::bit_cast<float>(buffer_.get32(handle.value()))
           : unpackInlineInteger(handle.value());
 
       return handle.type() == StyleValueHandle::Type::Point
           ? StyleLength::points(value)
-          : StyleLength::percent(value);
+          : handle.isCalc() ? getCalc<StyleLength>(handle)
+                            : StyleLength::percent(value);
     }
   }
 
@@ -99,14 +105,16 @@ class StyleValuePool {
     } else {
       assert(
           handle.type() == StyleValueHandle::Type::Point ||
-          handle.type() == StyleValueHandle::Type::Percent);
+          handle.type() == StyleValueHandle::Type::Percent ||
+          handle.type() == StyleValueHandle::Type::Calc);
       float value = (handle.isValueIndexed())
           ? std::bit_cast<float>(buffer_.get32(handle.value()))
           : unpackInlineInteger(handle.value());
 
       return handle.type() == StyleValueHandle::Type::Point
           ? StyleSizeLength::points(value)
-          : StyleSizeLength::percent(value);
+          : handle.isCalc() ? getCalc<StyleSizeLength>(handle)
+                            : StyleSizeLength::percent(value);
     }
   }
 
@@ -122,9 +130,27 @@ class StyleValuePool {
     }
   }
 
-  // Exported because the inline methods of the exported Style call it
-  YG_EXPORT FloatOptional
-  resolveLength(StyleValueHandle handle, float referenceLength) const;
+  // What a calc does where its property differs from a plain length
+  enum class CalcRule {
+    None,
+    // A margin, padding or minimum size whose percentage is of an indefinite
+    // size resolves it against zero (css-sizing-3 §5.2.1), which leaves the
+    // calc its point term
+    IndefiniteAsZero,
+    // A maximum size below zero is zero, as StyleSizeLength::resolve() has it
+    // for the other sizes
+    NonNegative,
+  };
+
+  // Defined, and exported for each CalcRule, in StyleValuePool.cpp
+  template <CalcRule rule>
+  FloatOptional resolveLength(StyleValueHandle handle, float referenceLength)
+      const;
+
+  FloatOptional resolveCalc(
+      StyleValueHandle handle,
+      float referenceLength,
+      CalcRule rule) const;
 
   float getStoredValue(StyleValueHandle handle) const {
     assert(
@@ -165,6 +191,29 @@ class StyleValuePool {
       handle.setValue(newIndex);
       handle.setValueIsIndexed();
     }
+  }
+
+  // A calc's two terms share one 64-bit element: points low, percent high
+  void storeCalc(StyleValueHandle& handle, float points, float percent) {
+    const auto terms =
+        (static_cast<uint64_t>(std::bit_cast<uint32_t>(percent)) << 32) |
+        std::bit_cast<uint32_t>(points);
+    handle.setType(StyleValueHandle::Type::Calc);
+
+    if (handle.isValueIndexed()) {
+      handle.setValue(buffer_.replace(handle.value(), terms));
+    } else {
+      handle.setValue(buffer_.push(terms));
+      handle.setValueIsIndexed();
+    }
+  }
+
+  template <typename LengthT>
+  LengthT getCalc(StyleValueHandle handle) const {
+    const uint64_t terms = buffer_.get64(handle.value());
+    return LengthT::calc(
+        std::bit_cast<float>(static_cast<uint32_t>(terms)),
+        std::bit_cast<float>(static_cast<uint32_t>(terms >> 32)));
   }
 
   void storeKeyword(
