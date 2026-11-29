@@ -7,7 +7,7 @@
  * @format
  */
 
-import type {ValueWithUnit, LayoutNode} from '../types.ts';
+import type {ValueWithUnit, GridTrack, LayoutNode} from '../types.ts';
 import {
   parseStyleAttribute,
   applyStyles,
@@ -22,6 +22,12 @@ interface TestCase {
   errata: string | null;
   disabled: boolean;
 }
+
+/**
+ * Thrown when a fixture uses a style that an emitter's binding does not
+ * expose, so that no test is generated in that language.
+ */
+export class UnsupportedStyleError extends Error {}
 
 /**
  * Abstract base class for language-specific test code emitters.
@@ -124,6 +130,50 @@ export default abstract class Emitter {
   abstract setBorder(node: string, edge: string, value: ValueWithUnit): void;
   abstract setGap(node: string, gutter: string, value: ValueWithUnit): void;
   abstract setAspectRatio(node: string, value: ValueWithUnit): void;
+
+  // Grid. An emitter overrides these once its binding exposes them.
+  setJustifyItems(_node: string, _value: string): void {
+    throw new UnsupportedStyleError('justify-items');
+  }
+  setJustifySelf(_node: string, _value: string): void {
+    throw new UnsupportedStyleError('justify-self');
+  }
+  setGridTemplateColumns(_node: string, _tracks: GridTrack[]): void {
+    throw new UnsupportedStyleError('grid-template-columns');
+  }
+  setGridTemplateRows(_node: string, _tracks: GridTrack[]): void {
+    throw new UnsupportedStyleError('grid-template-rows');
+  }
+  setGridAutoColumns(_node: string, _tracks: GridTrack[]): void {
+    throw new UnsupportedStyleError('grid-auto-columns');
+  }
+  setGridAutoRows(_node: string, _tracks: GridTrack[]): void {
+    throw new UnsupportedStyleError('grid-auto-rows');
+  }
+  setGridColumnStart(_node: string, _value: number): void {
+    throw new UnsupportedStyleError('grid-column-start');
+  }
+  setGridColumnStartSpan(_node: string, _value: number): void {
+    throw new UnsupportedStyleError('grid-column-start');
+  }
+  setGridColumnEnd(_node: string, _value: number): void {
+    throw new UnsupportedStyleError('grid-column-end');
+  }
+  setGridColumnEndSpan(_node: string, _value: number): void {
+    throw new UnsupportedStyleError('grid-column-end');
+  }
+  setGridRowStart(_node: string, _value: number): void {
+    throw new UnsupportedStyleError('grid-row-start');
+  }
+  setGridRowStartSpan(_node: string, _value: number): void {
+    throw new UnsupportedStyleError('grid-row-start');
+  }
+  setGridRowEnd(_node: string, _value: number): void {
+    throw new UnsupportedStyleError('grid-row-end');
+  }
+  setGridRowEndSpan(_node: string, _value: number): void {
+    throw new UnsupportedStyleError('grid-row-end');
+  }
 
   /**
    * Generate test code for a complete fixture.
