@@ -275,7 +275,11 @@ void constrainMaxSizeForMode(
   }
 }
 
-static void computeFlexBasisForChild(
+template <bool refreshWidthDependentFlexBasis>
+#if __has_cpp_attribute(gnu::always_inline)
+[[gnu::always_inline]]
+#endif
+static inline void computeFlexBasisForChild(
     const yoga::Node* const node,
     yoga::Node* const child,
     const float width,
@@ -347,7 +351,13 @@ static void computeFlexBasisForChild(
     // it once the container has an exact main size, where the items flex from
     // their flex bases. A container sized by its content within an available
     // size keeps it, as the item's contribution to that size.
-    if (child->getLayout().computedFlexBasis.isUndefined() ||
+    bool refreshBasis = false;
+    if constexpr (refreshWidthDependentFlexBasis) {
+      const auto& style = child->style();
+      refreshBasis = (isMainAxisRow && style.flexBasis().isPercent()) ||
+          style.hasPercentPadding();
+    }
+    if (child->getLayout().computedFlexBasis.isUndefined() || refreshBasis ||
         (child->getConfig()->isExperimentalFeatureEnabled(
              ExperimentalFeature::WebFlexBasis) &&
          (hasExactMainSize ||
@@ -869,7 +879,11 @@ float calculateAvailableInnerDimension(
   return availableInnerDim;
 }
 
-static float computeFlexBasisForChildren(
+template <bool refreshWidthDependentFlexBasis = false>
+#if __has_cpp_attribute(gnu::always_inline)
+[[gnu::always_inline]]
+#endif
+static inline float computeFlexBasisForChildren(
     yoga::Node* const node,
     const float availableInnerWidth,
     const float availableInnerHeight,
@@ -939,7 +953,7 @@ static float computeFlexBasisForChildren(
       child->setLayoutComputedFlexBasisGeneration(generationCount);
       child->setLayoutComputedFlexBasis(FloatOptional(0));
     } else {
-      computeFlexBasisForChild(
+      computeFlexBasisForChild<refreshWidthDependentFlexBasis>(
           node,
           child,
           availableInnerWidth,
@@ -960,6 +974,39 @@ static float computeFlexBasisForChildren(
   }
 
   return totalOuterFlexBasis;
+}
+
+#if __has_cpp_attribute(gnu::noinline)
+[[gnu::noinline]]
+#endif
+static float refreshContentSizedRootFlexBases(
+    yoga::Node* const node,
+    const float availableInnerWidth,
+    const float availableInnerHeight,
+    const float ownerWidth,
+    const float ownerHeight,
+    SizingMode widthSizingMode,
+    SizingMode heightSizingMode,
+    Direction direction,
+    FlexDirection mainAxis,
+    bool performLayout,
+    LayoutData& layoutMarkerData,
+    const uint32_t depth,
+    const uint32_t generationCount) {
+  return computeFlexBasisForChildren<true>(
+      node,
+      availableInnerWidth,
+      availableInnerHeight,
+      ownerWidth,
+      ownerHeight,
+      widthSizingMode,
+      heightSizingMode,
+      direction,
+      mainAxis,
+      performLayout,
+      layoutMarkerData,
+      depth,
+      generationCount);
 }
 
 // Whether what an earlier layout cached for `node` no longer holds: the node or
@@ -2358,7 +2405,7 @@ static void calculateLayoutImpl(
     const float availableWidth,
     const float availableHeight,
     const Direction ownerDirection,
-    const SizingMode widthSizingMode,
+    const SizingMode widthSizingModeKey,
     const SizingMode heightSizingMode,
     const float ownerWidth,
     const float ownerHeight,
@@ -2368,6 +2415,10 @@ static void calculateLayoutImpl(
     LayoutData& layoutMarkerData,
     const uint32_t depth,
     const uint32_t generationCount) {
+  // Use the untagged constraint for layout. Only the cache and basis refresh
+  // distinguish the two content-sized root passes from ordinary requests.
+  const SizingMode widthSizingMode =
+      CachedMeasurement::widthSizingModeForLayout(widthSizingModeKey);
   yoga::assertFatalWithNode(
       node,
       yoga::isUndefined(availableWidth)
@@ -2610,22 +2661,42 @@ static void calculateLayoutImpl(
 
   // STEP 3: DETERMINE FLEX BASIS FOR EACH ITEM
 
-  // Computed basis + margins + gap
-  float totalMainDim = 0;
-  totalMainDim += computeFlexBasisForChildren(
-      node,
-      availableInnerWidth,
-      availableInnerHeight,
-      availableInnerWidth,
-      ownerHeightForChildren,
-      widthSizingMode,
-      heightSizingMode,
-      direction,
-      mainAxis,
-      performLayout,
-      layoutMarkerData,
-      depth,
-      generationCount);
+  // Refresh during either root pass and during the first uncached layout
+  // after it, even if this node is now laid out as a flex item.
+  float totalMainDim;
+  if (CachedMeasurement::needsWidthDependentFlexBasisRefresh(
+          widthSizingModeKey, node->getLayout().cachedLayout.widthSizingMode))
+      [[unlikely]] {
+    totalMainDim = refreshContentSizedRootFlexBases(
+        node,
+        availableInnerWidth,
+        availableInnerHeight,
+        availableInnerWidth,
+        ownerHeightForChildren,
+        widthSizingMode,
+        heightSizingMode,
+        direction,
+        mainAxis,
+        performLayout,
+        layoutMarkerData,
+        depth,
+        generationCount);
+  } else {
+    totalMainDim = computeFlexBasisForChildren(
+        node,
+        availableInnerWidth,
+        availableInnerHeight,
+        availableInnerWidth,
+        ownerHeightForChildren,
+        widthSizingMode,
+        heightSizingMode,
+        direction,
+        mainAxis,
+        performLayout,
+        layoutMarkerData,
+        depth,
+        generationCount);
+  }
 
   if (childCount > 1) {
     totalMainDim +=
@@ -3484,7 +3555,7 @@ bool calculateLayoutInternal(
     layout->nextCachedMeasurementsIndex = 0;
     layout->cachedLayout.availableWidth = -1;
     layout->cachedLayout.availableHeight = -1;
-    layout->cachedLayout.widthSizingMode = SizingMode::MaxContent;
+    layout->cachedLayout.invalidateWidthSizingMode();
     layout->cachedLayout.heightSizingMode = SizingMode::MaxContent;
     layout->cachedLayout.computedWidth = -1;
     layout->cachedLayout.computedHeight = -1;
@@ -3519,6 +3590,8 @@ bool calculateLayoutInternal(
   // they are the most expensive to measure, so it's worth avoiding redundant
   // measurements if at all possible.
   if (node->hasMeasureFunc()) {
+    const SizingMode requestedWidthSizingMode =
+        CachedMeasurement::widthSizingModeForLayout(widthSizingMode);
     const float marginAxisRow =
         node->style().computeMarginForAxis(FlexDirection::Row, ownerWidth);
     const float marginAxisColumn =
@@ -3526,11 +3599,12 @@ bool calculateLayoutInternal(
 
     // First, try to use the layout cache.
     if (canUseCachedMeasurement(
-            widthSizingMode,
+            requestedWidthSizingMode,
             availableWidth,
             heightSizingMode,
             availableHeight,
-            layout->cachedLayout.widthSizingMode,
+            CachedMeasurement::widthSizingModeForLayout(
+                layout->cachedLayout.widthSizingMode),
             layout->cachedLayout.availableWidth,
             layout->cachedLayout.heightSizingMode,
             layout->cachedLayout.availableHeight,
@@ -3550,11 +3624,12 @@ bool calculateLayoutInternal(
       // Try to use the measurement cache.
       for (size_t i = 0; i < layout->nextCachedMeasurementsIndex; i++) {
         if (canUseCachedMeasurement(
-                widthSizingMode,
+                requestedWidthSizingMode,
                 availableWidth,
                 heightSizingMode,
                 availableHeight,
-                layout->cachedMeasurements[i].widthSizingMode,
+                CachedMeasurement::widthSizingModeForLayout(
+                    layout->cachedMeasurements[i].widthSizingMode),
                 layout->cachedMeasurements[i].availableWidth,
                 layout->cachedMeasurements[i].heightSizingMode,
                 layout->cachedMeasurements[i].availableHeight,
@@ -3814,7 +3889,7 @@ void calculateLayout(
         YGUndefined,
         height,
         ownerDirection,
-        SizingMode::MaxContent,
+        CachedMeasurement::contentSizedRootWidthMode(SizingMode::MaxContent),
         heightSizingMode,
         ownerWidth,
         ownerHeight,
@@ -3825,7 +3900,8 @@ void calculateLayout(
         generationCount);
     width = node->getLayout().measuredDimension(Dimension::Width) +
         node->style().computeMarginForAxis(FlexDirection::Row, ownerWidth);
-    widthSizingMode = SizingMode::StretchFit;
+    widthSizingMode =
+        CachedMeasurement::contentSizedRootWidthMode(SizingMode::StretchFit);
   }
   const bool didLayout = calculateLayoutInternal(
       node,
