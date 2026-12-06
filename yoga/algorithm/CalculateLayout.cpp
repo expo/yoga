@@ -25,6 +25,8 @@
 #include <yoga/algorithm/BoundAxis.h>
 #include <yoga/algorithm/Cache.h>
 #include <yoga/algorithm/CalculateLayout.h>
+#include <yoga/algorithm/CalculateLayoutCache.h>
+#include <yoga/algorithm/ContentSizedRootLayout.h>
 #include <yoga/algorithm/FlexBasis.h>
 #include <yoga/algorithm/FlexDirection.h>
 #include <yoga/algorithm/FlexLine.h>
@@ -42,30 +44,6 @@
 namespace facebook::yoga {
 
 constinit std::atomic<uint32_t> gCurrentGenerationCount(0);
-
-// Whether the exact height `node` is laid out at is the main size of an item
-// that is not definite: the container is a column whose own height is
-// indefinite, and the item has no definite height, no definite flex basis
-// (css-flexbox-1 §9.8) and no aspect ratio to take a height from its width.
-// Yoga's `flex: <number>` is not a definite flex basis here: it stands for the
-// web's, whose basis is `0%`, which an indefinite container cannot resolve.
-static bool isIndefiniteMainSizeOfColumnItem(
-    const yoga::Node* const node,
-    const float ownerHeight) {
-  if (yoga::isDefined(ownerHeight)) {
-    return false;
-  }
-  auto owner = node->getOwner();
-  while (owner != nullptr && owner->style().display() == Display::Contents) {
-    owner = owner->getOwner();
-  }
-  return owner != nullptr && isColumn(owner->style().flexDirection()) &&
-      node->getProcessedDimension(Dimension::Height)
-          .resolve(ownerHeight)
-          .isUndefined() &&
-      node->style().flexBasis().resolve(ownerHeight).isUndefined() &&
-      node->style().aspectRatio().isUndefined();
-}
 
 void constrainMaxSizeForMode(
     const yoga::Node* node,
@@ -420,19 +398,6 @@ float calculateAvailableInnerDimension(
   }
 
   return availableInnerDim;
-}
-
-// Whether what an earlier layout cached for `node` no longer holds: the node or
-// a descendant changed and has not been visited in this layout yet, or its
-// config or the direction it inherits changed.
-static bool isCacheStale(
-    const yoga::Node* const node,
-    const Direction ownerDirection,
-    const uint32_t generationCount) {
-  const LayoutResults& layout = node->getLayout();
-  return (node->isDirty() && layout.generationCount != generationCount) ||
-      layout.configVersion != node->getConfig()->getVersion() ||
-      layout.lastOwnerDirection != ownerDirection;
 }
 
 // A min-content size memoized in this layout holds for the rest of it, and one
@@ -3404,6 +3369,41 @@ static std::optional<float> calculateLayoutImpl(
   return std::nullopt;
 }
 
+// Invoke calculateLayoutImpl without a cache lookup for a content-sized root
+// pass, returning the optional exact width for a content-sized row
+// continuation.
+std::optional<float> calculateLayoutImplForContentSizedRoot(
+    yoga::Node* const node,
+    const float availableWidth,
+    const float availableHeight,
+    const Direction ownerDirection,
+    const SizingMode widthSizingMode,
+    const SizingMode heightSizingMode,
+    const float ownerWidth,
+    const float ownerHeight,
+    const bool hasDefiniteHeight,
+    const bool performLayout,
+    const LayoutPassReason reason,
+    LayoutData& layoutMarkerData,
+    const uint32_t depth,
+    const uint32_t generationCount) {
+  return calculateLayoutImpl(
+      node,
+      availableWidth,
+      availableHeight,
+      ownerDirection,
+      widthSizingMode,
+      heightSizingMode,
+      ownerWidth,
+      ownerHeight,
+      hasDefiniteHeight,
+      performLayout,
+      reason,
+      layoutMarkerData,
+      depth,
+      generationCount);
+}
+
 //
 // This is a wrapper around the calculateLayoutImpl function. It determines
 // whether the layout request is redundant and can be skipped.
@@ -3412,24 +3412,6 @@ static std::optional<float> calculateLayoutImpl(
 //  Input parameters are the same as calculateLayoutImpl (see above)
 //  Return parameter is true if layout was performed, false if skipped
 //
-// A cached result holds only for the owner size it was computed against when
-// the node's style resolves a percentage against that size. If the node has
-// children, it also holds only while the node's height is as definite as it
-// was, which their percentage heights depend on.
-static bool isCachedForOwnerSize(
-    const yoga::Node* const node,
-    const CachedMeasurement& cachedMeasurement,
-    const float ownerWidth,
-    const float ownerHeight,
-    const bool hasDefiniteHeight) {
-  return (!node->style().resolvesAgainstOwnerWidth() ||
-          yoga::inexactEquals(cachedMeasurement.ownerWidth, ownerWidth)) &&
-      (!node->style().resolvesAgainstOwnerHeight() ||
-       yoga::inexactEquals(cachedMeasurement.ownerHeight, ownerHeight)) &&
-      (node->getChildCount() == 0 ||
-       cachedMeasurement.hasDefiniteHeight == hasDefiniteHeight);
-}
-
 bool calculateLayoutInternal(
     yoga::Node* const node,
     const float availableWidth,
@@ -3444,145 +3426,26 @@ bool calculateLayoutInternal(
     LayoutData& layoutMarkerData,
     uint32_t depth,
     const uint32_t generationCount) {
-  LayoutResults* layout = &node->getLayout();
-
   depth++;
 
-  // Whether the node's height is definite, so that its children's percentage
-  // heights resolve against it: the node is laid out at an exact height, which
-  // is its own definite height, its stretched cross size, or its flexed main
-  // size if that is definite (css-flexbox-1 §9.8).
   const bool hasDefiniteHeight =
-      node->hasErrata(Errata::PercentHeightAgainstIndefiniteOwner) ||
-      (heightSizingMode == SizingMode::StretchFit &&
-       !isIndefiniteMainSizeOfColumnItem(node, ownerHeight));
+      hasDefiniteHeightForLayout(node, heightSizingMode, ownerHeight);
 
-  CachedMeasurement* cachedResults = nullptr;
+  const CachedMeasurement* cachedResults = lookupCachedLayout(
+      node,
+      availableWidth,
+      availableHeight,
+      ownerDirection,
+      widthSizingMode,
+      heightSizingMode,
+      ownerWidth,
+      ownerHeight,
+      hasDefiniteHeight,
+      performLayout,
+      layoutMarkerData,
+      generationCount);
 
-  // Determine whether the results are already cached. We maintain a separate
-  // cache for layouts and measurements. A layout operation modifies the
-  // positions and dimensions for nodes in the subtree. The algorithm assumes
-  // that each node gets laid out a maximum of one time per tree layout, but
-  // multiple measurements may be required to resolve all of the flex
-  // dimensions. We handle nodes with measure functions specially here because
-  // they are the most expensive to measure, so it's worth avoiding redundant
-  // measurements if at all possible.
-  const bool needToVisitNode =
-      isCacheStale(node, ownerDirection, generationCount);
-
-  if (needToVisitNode) {
-    // Invalidate the cached results.
-    layout->nextCachedMeasurementsIndex = 0;
-    layout->cachedLayout.availableWidth = -1;
-    layout->cachedLayout.availableHeight = -1;
-    layout->cachedLayout.widthSizingMode = SizingMode::MaxContent;
-    layout->cachedLayout.heightSizingMode = SizingMode::MaxContent;
-    layout->cachedLayout.computedWidth = -1;
-    layout->cachedLayout.computedHeight = -1;
-    layout->cachedLayout.ownerWidth = -1;
-    layout->cachedLayout.ownerHeight = -1;
-    // A min-content size memoized earlier in this layout already reflects the
-    // change.
-    for (auto& minContentGeneration : layout->minContentGeneration) {
-      if (minContentGeneration != generationCount) {
-        minContentGeneration = 0;
-      }
-    }
-  } else if (node->hasMeasureFunc()) {
-    const float marginAxisRow =
-        node->style().computeMarginForAxis(FlexDirection::Row, ownerWidth);
-    const float marginAxisColumn =
-        node->style().computeMarginForAxis(FlexDirection::Column, ownerWidth);
-
-    // First, try to use the layout cache.
-    if (canUseCachedMeasurement(
-            widthSizingMode,
-            availableWidth,
-            heightSizingMode,
-            availableHeight,
-            layout->cachedLayout.widthSizingMode,
-            layout->cachedLayout.availableWidth,
-            layout->cachedLayout.heightSizingMode,
-            layout->cachedLayout.availableHeight,
-            layout->cachedLayout.computedWidth,
-            layout->cachedLayout.computedHeight,
-            marginAxisRow,
-            marginAxisColumn,
-            node->getConfig()) &&
-        isCachedForOwnerSize(
-            node,
-            layout->cachedLayout,
-            ownerWidth,
-            ownerHeight,
-            hasDefiniteHeight)) {
-      cachedResults = &layout->cachedLayout;
-    } else {
-      // Try to use the measurement cache.
-      for (size_t i = 0; i < layout->nextCachedMeasurementsIndex; i++) {
-        if (canUseCachedMeasurement(
-                widthSizingMode,
-                availableWidth,
-                heightSizingMode,
-                availableHeight,
-                layout->cachedMeasurements[i].widthSizingMode,
-                layout->cachedMeasurements[i].availableWidth,
-                layout->cachedMeasurements[i].heightSizingMode,
-                layout->cachedMeasurements[i].availableHeight,
-                layout->cachedMeasurements[i].computedWidth,
-                layout->cachedMeasurements[i].computedHeight,
-                marginAxisRow,
-                marginAxisColumn,
-                node->getConfig()) &&
-            isCachedForOwnerSize(
-                node,
-                layout->cachedMeasurements[i],
-                ownerWidth,
-                ownerHeight,
-                hasDefiniteHeight)) {
-          cachedResults = &layout->cachedMeasurements[i];
-          break;
-        }
-      }
-    }
-  } else if (performLayout) {
-    if (layout->cachedLayout.widthSizingMode == widthSizingMode &&
-        layout->cachedLayout.heightSizingMode == heightSizingMode &&
-        yoga::inexactEquals(
-            layout->cachedLayout.availableWidth, availableWidth) &&
-        yoga::inexactEquals(
-            layout->cachedLayout.availableHeight, availableHeight) &&
-        isCachedForOwnerSize(
-            node,
-            layout->cachedLayout,
-            ownerWidth,
-            ownerHeight,
-            hasDefiniteHeight)) {
-      cachedResults = &layout->cachedLayout;
-    }
-  } else {
-    for (uint32_t i = 0; i < layout->nextCachedMeasurementsIndex; i++) {
-      auto& measurement = layout->cachedMeasurements[i];
-      if (measurement.widthSizingMode == widthSizingMode &&
-          measurement.heightSizingMode == heightSizingMode &&
-          yoga::inexactEquals(measurement.availableWidth, availableWidth) &&
-          yoga::inexactEquals(measurement.availableHeight, availableHeight) &&
-          isCachedForOwnerSize(
-              node, measurement, ownerWidth, ownerHeight, hasDefiniteHeight)) {
-        cachedResults = &measurement;
-        break;
-      }
-    }
-  }
-
-  if (cachedResults != nullptr) {
-    layout->setMeasuredDimension(
-        Dimension::Width, cachedResults->computedWidth);
-    layout->setMeasuredDimension(
-        Dimension::Height, cachedResults->computedHeight);
-
-    (performLayout ? layoutMarkerData.cachedLayouts
-                   : layoutMarkerData.cachedMeasures) += 1;
-  } else {
+  if (cachedResults == nullptr) {
     // Cache the result of the exact pass under the constraints that requested
     // it
     float passWidth = availableWidth;
@@ -3605,67 +3468,21 @@ bool calculateLayoutInternal(
       passWidth = *exactWidth;
       passWidthMode = SizingMode::StretchFit;
     }
-    layout->lastOwnerDirection = ownerDirection;
-    layout->configVersion = node->getConfig()->getVersion();
-
-    layoutMarkerData.maxMeasureCache = std::max(
-        layoutMarkerData.maxMeasureCache,
-        layout->nextCachedMeasurementsIndex + 1u);
-
-    if (layout->nextCachedMeasurementsIndex ==
-        LayoutResults::MaxCachedMeasurements) {
-      layout->nextCachedMeasurementsIndex = 0;
-    }
-
-    CachedMeasurement* newCacheEntry = nullptr;
-    if (performLayout) {
-      // Use the single layout cache entry.
-      newCacheEntry = &layout->cachedLayout;
-    } else {
-      // Allocate a new measurement cache entry.
-      newCacheEntry =
-          &layout->cachedMeasurements[layout->nextCachedMeasurementsIndex];
-      layout->nextCachedMeasurementsIndex++;
-    }
-
-    newCacheEntry->availableWidth = availableWidth;
-    newCacheEntry->availableHeight = availableHeight;
-    newCacheEntry->widthSizingMode = widthSizingMode;
-    newCacheEntry->heightSizingMode = heightSizingMode;
-    newCacheEntry->computedWidth = layout->measuredDimension(Dimension::Width);
-    newCacheEntry->computedHeight =
-        layout->measuredDimension(Dimension::Height);
-    newCacheEntry->ownerWidth = ownerWidth;
-    newCacheEntry->ownerHeight = ownerHeight;
-    newCacheEntry->hasDefiniteHeight = hasDefiniteHeight;
+    commitCachedLayout(
+        node,
+        availableWidth,
+        availableHeight,
+        ownerDirection,
+        widthSizingMode,
+        heightSizingMode,
+        ownerWidth,
+        ownerHeight,
+        hasDefiniteHeight,
+        performLayout,
+        layoutMarkerData);
   }
 
-  if (performLayout) {
-    node->setLayoutDimension(
-        node->getLayout().measuredDimension(Dimension::Width),
-        Dimension::Width);
-    node->setLayoutDimension(
-        node->getLayout().measuredDimension(Dimension::Height),
-        Dimension::Height);
-
-    node->setHasNewLayout(true);
-    node->setDirty(false);
-  }
-
-  layout->generationCount = generationCount;
-
-  LayoutType layoutType;
-  if (performLayout) {
-    layoutType = cachedResults == &layout->cachedLayout
-        ? LayoutType::kCachedLayout
-        : LayoutType::kLayout;
-  } else {
-    layoutType = cachedResults != nullptr ? LayoutType::kCachedMeasure
-                                          : LayoutType::kMeasure;
-  }
-  Event::publish<Event::NodeLayout>(node, {layoutType});
-
-  return cachedResults == nullptr;
+  return finishLayoutPass(node, cachedResults, performLayout, generationCount);
 }
 
 // Generation 0 stands for none in `LayoutResults`, so the count skips it when
@@ -3678,21 +3495,6 @@ static uint32_t nextGenerationCount() {
   } while (!gCurrentGenerationCount.compare_exchange_weak(
       current, next, std::memory_order_relaxed));
   return next;
-}
-
-// Whether an in-flow child of `node` has a size, margin, padding or horizontal
-// offset that is a percentage of the node's width.
-static bool hasChildWithPercentageOfWidth(const yoga::Node* const node) {
-  for (const auto child : node->getLayoutChildren()) {
-    const auto& style = child->style();
-    if (style.display() != Display::None &&
-        style.positionType() != PositionType::Absolute &&
-        (style.resolvesAgainstOwnerWidth() ||
-         style.hasPercentHorizontalPosition())) {
-      return true;
-    }
-  }
-  return false;
 }
 
 void calculateLayout(
@@ -3774,41 +3576,32 @@ void calculateLayout(
   // its max-content width first, which its own minimum and maximum bound, and
   // lay it out at the width the measurement finds, as a node inside a tree is.
   // Measuring within a maximum width would resolve the percentages against it.
-  if (widthSizingMode != SizingMode::StretchFit &&
-      !node->hasErrata(Errata::ContentSizedPercentWidthUnresolved) &&
-      hasChildWithPercentageOfWidth(node)) {
-    calculateLayoutInternal(
-        node,
-        YGUndefined,
-        height,
-        ownerDirection,
-        SizingMode::MaxContent,
-        heightSizingMode,
-        ownerWidth,
-        ownerHeight,
-        false,
-        LayoutPassReason::kInitial,
-        markerData,
-        0, // tree root
-        generationCount);
-    width = node->getLayout().measuredDimension(Dimension::Width) +
-        node->style().computeMarginForAxis(FlexDirection::Row, ownerWidth);
-    widthSizingMode = SizingMode::StretchFit;
-  }
-  const bool didLayout = calculateLayoutInternal(
-      node,
-      width,
-      height,
-      ownerDirection,
-      widthSizingMode,
-      heightSizingMode,
-      ownerWidth,
-      ownerHeight,
-      true,
-      LayoutPassReason::kInitial,
-      markerData,
-      0, // tree root
-      generationCount);
+  const bool didLayout = widthSizingMode != SizingMode::StretchFit &&
+          !node->hasErrata(Errata::ContentSizedPercentWidthUnresolved) &&
+          hasChildWithPercentageOfWidth(node)
+      ? calculateContentSizedRootLayout(
+            node,
+            height,
+            ownerDirection,
+            heightSizingMode,
+            ownerWidth,
+            ownerHeight,
+            markerData,
+            generationCount)
+      : calculateLayoutInternal(
+            node,
+            width,
+            height,
+            ownerDirection,
+            widthSizingMode,
+            heightSizingMode,
+            ownerWidth,
+            ownerHeight,
+            true,
+            LayoutPassReason::kInitial,
+            markerData,
+            0, // tree root
+            generationCount);
 
   if (didLayout) {
     node->setPosition(node->getLayout().direction(), ownerWidth, ownerHeight);

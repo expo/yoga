@@ -33,6 +33,16 @@ struct CachedMeasurement {
   // heights resolved against it.
   bool hasDefiniteHeight{true};
 
+  // The width mode under which a content-sized root's two passes store and
+  // look up their results. Its high bit keeps those results and an ordinary
+  // request's from satisfying each other, because only the passes compute the
+  // flex bases that depend on the root's width afresh. Only a node with
+  // children, and so without a measure function, stores such results, and its
+  // lookups compare the width mode exactly.
+  static SizingMode contentSizedRootWidthMode(SizingMode mode) {
+    return static_cast<SizingMode>(static_cast<uint8_t>(mode) | 0x80);
+  }
+
   bool operator==(CachedMeasurement measurement) const {
     bool isEqual = widthSizingMode == measurement.widthSizingMode &&
         heightSizingMode == measurement.heightSizingMode &&
